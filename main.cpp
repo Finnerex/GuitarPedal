@@ -3,6 +3,7 @@
 #include "util.hpp"
 #include "effect.hpp"
 #include "gui.hpp"
+#include <stm32h7xx_hal_cortex.h>
 
 using namespace daisy;
 
@@ -10,8 +11,18 @@ using namespace daisy;
 #define NUM_EFFECTS 9 // idk maybe the user (I) will be able to add more in the interface
 Effect* effects[NUM_EFFECTS];
 
+int cb_time;
+int cb_max_time;
+
 static void Callback(AudioHandle::InputBuffer in, AudioHandle::OutputBuffer out, size_t size)
 {
+    static uint32_t start = System::GetUs();
+    cb_time = System::GetUs() - start;
+    start = System::GetUs();
+
+    if(cb_time > cb_max_time)
+        cb_max_time = cb_time;
+
     for (int i = 0; i < NUM_TOGGLE_CONTROLS; i++) { // kinda has to be here, shouldnt be too slow
         buttons[i]->update();
     }
@@ -41,6 +52,8 @@ volatile bool encoderPress;
 volatile bool backPress;
 volatile bool controlUpdateReady;
 
+// volatile int numControlRuns = 0;
+
 typedef struct {
     volatile int encoderMove;
     volatile bool encoderPress;
@@ -48,6 +61,11 @@ typedef struct {
 } ControlData;
 
 void ControlsTimerCallback(void* data) {
+
+    // if (++numControlRuns < 3) {
+    //     numControlRuns = 0;
+    //     return;
+    // }
     
     // ControlData* cd = (ControlData*) data; // local doesnt seem to work lmao
 
@@ -76,6 +94,12 @@ void ControlsTimerCallback(void* data) {
 
 }
 
+void ShifterTimerCallback(void* data) {
+
+    ((PitchShifter*)data)->onTimer();
+
+}
+
 void draw(void);
 void step(void);
 
@@ -85,12 +109,16 @@ Window* currentWindow;
 Window* startWindow;
 
 TimerHandle controlsTimerHandle;
+TimerHandle shifterTimerHandle;
+
 
 int main(void)
 {
     hw.Init();
     hw.SetAudioBlockSize(BLOCK_SIZE);
-    hw.SetAudioSampleRate(SaiHandle::Config::SampleRate::SAI_48KHZ);
+    hw.SetAudioSampleRate(SaiHandle::Config::SampleRate::SAI_48KHZ); // TODO CHANGE BACK
+
+    if (roundf(hw.AudioSampleRate()) != SAMPLE_RATE) return 0; // for safety
 
     // display
     Display::Config dispCfg;
@@ -103,6 +131,11 @@ int main(void)
     
     display.Init(dispCfg);
 
+    // display.Fill(false);
+    // display.SetCursor(10, 10);
+    // display.WriteChar('A', Font_11x18, true);
+    // display.Update();
+
     currentWindow = &mainWindow;
     startWindow = &mainWindow;
 
@@ -110,10 +143,11 @@ int main(void)
 
     persistentData.Init({});
 
-    // effects
+    // effects (I know new is like dubious in embedded but it works for now)
     Looper* looper = new Looper(true);
     boolParams[bp++] = &looper->enabled;
     boolParams[bp++] = &looper->recordingEnabled;
+    floatParams[fp++] = &looper->mix;
 
     Delay* delay = new Delay(true);
     boolParams[bp++] = &delay->enabled;
@@ -152,7 +186,7 @@ int main(void)
     floatParams[fp++] = &metronome->volume;
     metronomeWindow.metronome = metronome;
 
-    PitchShifter* shifter = new PitchShifter(true);
+    PitchShifter* shifter = new PitchShifter(false);
     boolParams[bp++] = &shifter->enabled;
     boolParams[bp++] = &shifter->daisyMode;
     boolParams[bp++] = &shifter->quantized;
@@ -225,21 +259,34 @@ int main(void)
     encoder.Init(seed::D4, seed::D3, seed::D5);
 
     rgbLed.Init(seed::D0, seed::D1, seed::D2, false);
-    
 
-    TimerHandle::Config timerCfg;
-    timerCfg.periph = TimerHandle::Config::Peripheral::TIM_5;
-    timerCfg.dir = TimerHandle::Config::CounterDir::UP;
-    timerCfg.period = System::GetPClk2Freq() * 2 / CONTROLS_UPDATE_RATE;
-    timerCfg.enable_irq = true;
+    TimerHandle::Config controlsTimerCfg;
+    controlsTimerCfg.periph = TimerHandle::Config::Peripheral::TIM_4;
+    controlsTimerCfg.dir = TimerHandle::Config::CounterDir::UP;
+    controlsTimerCfg.period = 0xFFFF/* System::GetPClk2Freq() * 2 / CONTROLS_UPDATE_RATE */;
+    controlsTimerCfg.enable_irq = true;
 
     volatile ControlData cd = { 0 };
 
-    controlsTimerHandle.Init(timerCfg);
+    controlsTimerHandle.Init(controlsTimerCfg);
+    controlsTimerHandle.SetPrescaler(2); // makes it twice as slow
     controlsTimerHandle.SetCallback(ControlsTimerCallback, (void*)&cd);
+    HAL_NVIC_SetPriority(TIM4_IRQn, 7, 0);
     controlsTimerHandle.Start();
 
+    TimerHandle::Config shifterTimerCfg;
+    shifterTimerCfg.periph = TimerHandle::Config::Peripheral::TIM_5;
+    shifterTimerCfg.dir = TimerHandle::Config::CounterDir::UP;
+    shifterTimerCfg.period = System::GetPClk2Freq() * 2 * SHIFTER_NEW_SAMPLES / SAMPLE_RATE; 
+    shifterTimerCfg.enable_irq = true;
+
+    shifterTimerHandle.Init(shifterTimerCfg);
+    shifterTimerHandle.SetCallback(ShifterTimerCallback, shifter);
+    HAL_NVIC_SetPriority(TIM5_IRQn, 6, 0); 
+
+
     hw.StartAudio(Callback);
+    shifterTimerHandle.Start();
 
 
     while(true) {
@@ -289,6 +336,39 @@ void draw(void) {
 
     if (currentWindow != nullptr) {
         currentWindow->draw(&display);
+    } else { // todo: remove, for testing
+        char time_str[12];
+
+        PitchShifter* sh = static_cast<PitchShifter*>(effects[1]);
+
+        display.SetCursor(2, 2); //
+        sprintf(time_str, "f %d", sh->fft_time);
+        display.WriteString(time_str, Font_7x10, true);
+        
+        display.SetCursor(2, 14);
+        sprintf(time_str, "p %d", sh->process_time);
+        display.WriteString(time_str, Font_7x10, true);
+
+        display.SetCursor(2, 26);
+        sprintf(time_str, "i %d", sh->ifft_time);
+        display.WriteString(time_str, Font_7x10, true);
+
+        display.SetCursor(2, 38);
+        sprintf(time_str, "r %d", sh->resample_time);
+        display.WriteString(time_str, Font_7x10, true);
+
+        display.SetCursor(2, 50); // comes out to 666us, should be perfect
+        sprintf(time_str, "c %d", cb_time);
+        display.WriteString(time_str, Font_7x10, true);
+
+        display.SetCursor(60, 50); // comes out to 666us, should be perfect
+        snprintf(time_str, 12, "cm %d", cb_max_time);
+        display.WriteString(time_str, Font_7x10, true);
+        
+        // DO MATH TO CHECK IF SHIFTER TIMER IS BLOCKING AUDIO CB this is not the case broleo
+        // if audio cb runs in less than 700us then probably thats whats wrong or something
+
+
     }
 
     display.Update();

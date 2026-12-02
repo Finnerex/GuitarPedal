@@ -20,91 +20,91 @@ void* sdram_alloc(size_t size, bool zero) {
         for (size_t i = 0; i < size; i++) {
             ((uint8_t*)ptr)[i] = 0;
         }
-    }
+    } 
 
     return ptr;
 }
 
+FFT::FFT(int N, int zeroPad, bool inv, std::complex<float>* twiddles, std::complex<float>* invTwiddles) : N(N), zeroPad(zeroPad), twiddles(twiddles), invTwiddles(invTwiddles) {
+    makeTwiddles(twiddles, 1);
 
+    shift = __CLZ(N) + 1;
 
-// thanks wikipedia
-// TODO: maybe make it work with zero padding (without hopefully using too much more memory)
-// buf size is size of input: zero padded from bufSize to N, X should have size N though
-// void ditfft2(float* x, int N, int s, std::complex<float>* X)
-// {
-
-//     if (N == 1) {
-//         X[0] = x[0];
-//         return;
-//     }
-
-//     ditfft2(x, N/2, 2 * s, X);
-//     ditfft2(x + s, N/2, 2 * s, X + N/2);
-
-//     for (int k = 0; k < N/2; k++) {
-//         std::complex<float> p = X[k];
-//         std::complex<float> q = exp(-2 * (float)My_PI * 1if * (float)k / (float)N) * X[k + N / 2];
-//         X[k] = p + q;
-//         X[k + N / 2] = p - q;
-//     }
-
-// }
-
-void ditfft2(float* x, int N, int s, int xi, std::complex<float>* X, int bufSize);
-
-void fft(float* x, int N, std::complex<float>* X, int zeroPad) {
-    ditfft2(x, N, 1, 0, X, N - zeroPad);
+    if (inv)
+        makeTwiddles(invTwiddles, -1);
 }
 
-void ditfft2(float* x, int N, int s, int xi, std::complex<float>* X, int bufSize)
-{
 
-    if (N == 1) {
-
-        if (xi >= bufSize)
-            X[0] = 0;
-        else
-            X[0] = x[xi];
-
-        return;
-    }
-
-    ditfft2(x, N/2, 2 * s, xi, X, bufSize);
-    ditfft2(x, N/2, 2 * s, xi + s, X + N/2, bufSize);
-
-    for (int k = 0; k < N/2; k++) {
-        std::complex<float> p = X[k];
-        std::complex<float> q = exp(-2 * (float)My_PI * 1if * (float)k / (float)N) * X[k + N / 2];
-        X[k] = p + q;
-        X[k + N / 2] = p - q;
-    }
-
-}
-
-void iditfft2(std::complex<float>* X, int N, int s, float* x);
-
-void ifft(std::complex<float>* X, int N, float* x) {
-    iditfft2(X, N, 1, x);
-}
-
-// non normalize and maybe not correct idk
-void iditfft2(std::complex<float>* X, int N, int s, float* x)
-{
-    if (N == 1) {
-        x[0] = X[0].real();
-        return;
-    }
-
-    iditfft2(X, N / 2, 2 * s, x);
-    iditfft2(X + N / 2, N / 2, 2 * s, x + s);
+void FFT::makeTwiddles(std::complex<float>* buf, int inv) {
 
     for (int k = 0; k < N / 2; k++) {
-        std::complex<float> p = x[k];
-        std::complex<float> q = exp(2 * My_PI * 1if * (float)k / (float)N) * x[k + N / 2];
+        float angle = -2.0f * inv * My_PI * k / N;
 
-        x[k] = (p + q).real();
-        x[k + N / 2] = (p - q).real();
+        buf[k] = { std::cos(angle), std::sin(angle) };
     }
+}
+
+void FFT::init_fft(float *x, std::complex<float> *X) {
+    for (int i = 0; i < N - zeroPad; i++) {
+        X[reverse(i)] = { x[i], 0 };
+    }
+
+    for (int i = N - zeroPad; i < N; i++) {
+        X[reverse(i)] = { 0, 0 };
+    }
+}
+
+void FFT::init_ifft(std::complex<float> *x, std::complex<float> *X) {
+    for (int i = 0; i < N - zeroPad; i++) {
+        x[reverse(i)] = X[i];
+    }
+}
+// #include "arm_math.h"
+// arm_rfft_fast_instance_f32* fftInstance;
+// void test() {
+//     arm_rfft_fast_f32(fftInstance,(float32_t*)&in[0],fftBuffer,0);
+// }
+
+
+void FFT::fft(float* x, std::complex<float>* X) {
+    init_fft(x, X);
+
+    for (int i = 2; i <= N; i <<= 1) {
+        for (int j = 0; j < N; j += i) {
+            for (int k = j; k < j + (i >> 1); k++) {
+
+                int twiddleIndex = (k - j) * (N / i);
+                std::complex<float> s = X[k];
+                std::complex<float> t = X[k + (i >> 1)] * twiddles[twiddleIndex];
+
+                X[k] = s + t;
+                X[k + (i >> 1)] = s - t;
+                                
+            }
+        }
+    }
+
+}
+
+// very similar but i wanted to keep them separate
+void FFT::ifft(std::complex<float>* x, std::complex<float>* X) {
+    init_ifft(x, X);
+
+    for (int i = 2; i <= N; i <<= 1) {
+        for (int j = 0; j < N; j += i) {
+            for (int k = j; k < j + (i >> 1); k++) {
+
+                int twiddleIndex = (k - j) * (N / i);
+                std::complex<float> s = x[k];
+                std::complex<float> t = x[k + (i >> 1)] * invTwiddles[twiddleIndex];
+
+                x[k] = s + t;
+                x[k + (i >> 1)] = s - t;
+                
+            }
+        }
+    }
+
 }
 
 inline float lerp(float a, float b, float t) {
@@ -115,7 +115,9 @@ void resample(float* in, float* out, float ratio, int outLen) {
 
     float inSamp = 0;
     for (int i = 0; i < outLen; i++) {
-        out[i] = lerp(in[(int)inSamp], in[(int)(inSamp + 1)], inSamp - (int)inSamp);
+        int idx = inSamp;
+
+        out[i] = lerp(in[idx], in[idx + 1], inSamp - idx);
         inSamp += ratio;
     }
 

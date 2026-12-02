@@ -5,14 +5,14 @@
 #include <complex>
 #include "daisy_seed.h"
 
-#define SAMPLE_RATE 48000
+#define SAMPLE_RATE 48000 //48000
 #define INV_SAMPLE_RATE (1/(float)SAMPLE_RATE)
 #define BLOCK_SIZE 32
-
+ // test
 #define MEMORY_SIZE (60 * 1024 * 1024)
 
 #define NUM_BOOL_PARAMETERS 13
-#define NUM_FLOAT_PARAMETERS 13
+#define NUM_FLOAT_PARAMETERS 14
 
 #define NUM_VARIABLE_CONTROLS 4
 #define NUM_TOGGLE_CONTROLS 4
@@ -22,9 +22,43 @@ void* sdram_alloc(size_t size, bool zero = false);
 
 float frequencyToNote(float freq, const char** note, int* octave);
 
-void fft(float* x, int N, std::complex<float>* X, int zeroPad);
-// void ditfft2(float* x, int N, int s, std::complex<float>* X);
-void ifft(std::complex<float>* X, int N, float* x);
+
+class FFT {
+
+    int N;
+    int shift; // (sizeof(int) * 8) - log2(N) aka (leading zeros of N) + 1
+    int zeroPad;
+    std::complex<float>* twiddles;
+    std::complex<float>* invTwiddles;
+
+    inline int reverse(int x) { // TODO: maybe precalc bit reversal or inline asm
+
+        return __RBIT(x) >> shift;
+        // int res = 0;
+        // int bits = std::log2(N);
+
+        // for (int i = 0; i < bits; i++) {
+        //     if (x & (1 << i))
+        //         res |= (1 << (bits - 1 - i));
+        // }
+
+        // return res;
+    }
+
+    void init_fft(float *x, std::complex<float> *X);
+    void init_ifft(std::complex<float> *x, std::complex<float> *X);
+    void makeTwiddles(std::complex<float>* buf, int inv);
+
+public:
+
+    FFT() : N(0), zeroPad(0), twiddles(nullptr), invTwiddles(nullptr) {};
+    FFT(int N, int zeroPad, bool inv, std::complex<float>* twiddles, std::complex<float>* invTwiddles);
+
+    
+    void fft(float* x, std::complex<float>* X);
+    void ifft(std::complex<float>* x, std::complex<float>* X);
+
+};
 
 class CircularBuffer {
 

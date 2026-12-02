@@ -145,6 +145,7 @@ class Looper : public Effect {
 
 public:
     EffectParameter<bool> recordingEnabled = EffectParameter<bool>("Loop Record", false);
+    EffectParameter<float> mix = EffectParameter<float>("Looper Mix", 0.8f);
 
     Looper(bool series);
     void apply(const float* in, float* out, size_t samples);
@@ -183,8 +184,11 @@ class Tuner : public Effect {
 
     bool usingBufferA = false;
     int currentDftWindowSamples = 0;
-    std::complex<float> dftFrequencyBuffer[DFT_WINDOW_SAMPLES + DFT_ZERO_PAD]; // maybe zero pad, idk. (f = k*fs/N) // TODO: sdram_alloc this (i think)
+    std::complex<float>* dftFrequencyBuffer/* [DFT_WINDOW_SAMPLES + DFT_ZERO_PAD] */; // maybe zero pad, idk. (f = k*fs/N) // TODO: sdram_alloc this (i think)
     bool newDftReady = false;
+
+    FFT fft_obj;
+    // std::complex<float>* twiddles;
 
 public:
     float maxFrequency = 0;
@@ -313,26 +317,32 @@ public:
 };
 
 
-#define SHIFTER_WINDOW_SIZE 1024
+
+#define SHIFTER_WINDOW_SIZE 1024 // 1024
 #define SHIFTER_NEW_SAMPLES (SHIFTER_WINDOW_SIZE / 4) // 256
 class PitchShifter : public Effect {
-
+ // test
     // hella buffers bruh
     CircularBuffer windowInputSamples; // maybe i should do an A/B with this but i dont want to. also maybe i should make a thing for handling this because i do it so often
-    float* windowBuffer;
-    float* windowOutputSamples;
-    std::complex<float> frequencyBuffer [SHIFT_BUFFER_SIZE]; // one of these will hold the previous window and the other the current
-    std::complex<float> frequencyOutputBuffer [SHIFT_BUFFER_SIZE];
-    float* lastPhiA;
-    float* lastPhiS;
-    float* synthesisBuffer;
-    float* resampleBuffer;
+    float/* * */ windowBuffer[SHIFTER_WINDOW_SIZE];
+    float/* * */ windowOutputSamples [SHIFTER_WINDOW_SIZE];
+    std::complex<float> frequencyBuffer [SHIFTER_WINDOW_SIZE]; // one of these will hold the previous window and the other the current
+    // std::complex<float> frequencyOutputBuffer [SHIFTER_WINDOW_SIZE];
+    float/* * */ lastPhiA [SHIFTER_WINDOW_SIZE];
+    float/* * */ lastPhiS [SHIFTER_WINDOW_SIZE];
+    std::complex<float>/* * */ synthesisBuffer [SHIFTER_WINDOW_SIZE];
+    float/* * */ resampleBuffer [SHIFTER_WINDOW_SIZE];
+    float outputBuffer [SHIFTER_WINDOW_SIZE];
 
     float hopS;
 
-    bool currentBufferA = true;
+    bool readyToProcess = false;
 
-    float* w;
+    float/* * */ w[SHIFTER_WINDOW_SIZE];
+    std::complex<float> twiddles[SHIFTER_WINDOW_SIZE / 2];
+    std::complex<float> invTwiddles[SHIFTER_WINDOW_SIZE / 2];
+    FFT fft_obj;
+
     int windowCurrentSamples = 0;
     size_t windowStartIdx = 0;
 
@@ -342,14 +352,21 @@ public:
     EffectParameter<bool> daisyMode = EffectParameter<bool>("Shifter Mode", false);
     EffectParameter<bool> quantized = EffectParameter<bool>("Quantize Shift", true);
     EffectParameter<float> amount = EffectParameter<float>("Shifter Amount", 0.5f);
+    // todo: add an additive mode where it mixes with main signal instead of replace? might get strange with delay
+
+        // todo: remove
+    volatile int fft_time;
+    volatile int process_time;
+    volatile int ifft_time;
+    volatile int resample_time;
 
     PitchShifter(bool series);
 
     void apply(const float* in, float* out, size_t samples);
     void update();
+    void onTimer();
 
 };
-
 
 
 

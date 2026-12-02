@@ -201,7 +201,7 @@ void Looper::apply(const float* in, float* out, size_t samples) {
     } else if (enabled.value && loopSamples > MIN_LOOP_SAMPLES) { // at least one second for playback to be allowed
 
         for (size_t i = 0; i < samples; i++) { 
-            out[i] += buffer[currentLoopSample + i];
+            out[i] += buffer[currentLoopSample + i] * mix.value;
         }
 
         currentLoopSample += samples;
@@ -242,7 +242,11 @@ void Delay::apply(const float* in, float* out, size_t samples) {
 Tuner::Tuner(bool series/* , size_t windowSize = DFT_WINDOW_SAMPLES */) : Effect(series) {
     dftTimeBufferA = (float*)sdram_alloc(DFT_WINDOW_SAMPLES * sizeof(float));
     dftTimeBufferB = (float*)sdram_alloc(DFT_WINDOW_SAMPLES * sizeof(float));
+    dftFrequencyBuffer = (std::complex<float>*)sdram_alloc((DFT_WINDOW_SAMPLES + DFT_ZERO_PAD) * sizeof(std::complex<float>));
     enabled = EffectParameter("> Tuner", false);
+    std::complex<float>* twiddles = (std::complex<float>*)sdram_alloc((DFT_WINDOW_SAMPLES + DFT_ZERO_PAD) / 2 * sizeof(std::complex<float>));
+
+    fft_obj = FFT(DFT_WINDOW_SAMPLES + DFT_ZERO_PAD, DFT_ZERO_PAD, false, twiddles, nullptr);
 }
 
 void Tuner::apply(const float *in, float *out, size_t samples) {
@@ -278,16 +282,18 @@ void Tuner::update() {
 
     // run dft
     if (usingBufferA)
-        fft(dftTimeBufferB, DFT_WINDOW_SAMPLES + DFT_ZERO_PAD, dftFrequencyBuffer, DFT_ZERO_PAD);
+        fft_obj.fft(dftTimeBufferB, dftFrequencyBuffer);
+        // fft(dftTimeBufferB, DFT_WINDOW_SAMPLES + DFT_ZERO_PAD, dftFrequencyBuffer, DFT_ZERO_PAD, twiddles);
         // ditfft2(dftTimeBufferB, DFT_WINDOW_SAMPLES, 1, dftFrequencyBuffer);
     else 
-        fft(dftTimeBufferA, DFT_WINDOW_SAMPLES + DFT_ZERO_PAD, dftFrequencyBuffer, DFT_ZERO_PAD);
+        fft_obj.fft(dftTimeBufferA, dftFrequencyBuffer);
+        // fft(dftTimeBufferA, DFT_WINDOW_SAMPLES + DFT_ZERO_PAD, dftFrequencyBuffer, DFT_ZERO_PAD, twiddles);
         // ditfft2(dftTimeBufferA, DFT_WINDOW_SAMPLES, 1, dftFrequencyBuffer);
 
     float maxMagnitude = 0;
     int maxIdx = 0;
 
-    for (int i = 0; i < DFT_WINDOW_SAMPLES / 2 + 1; i++) { // only half because it should be circular symmetric (real input signal)
+    for (int i = 0; i < (DFT_WINDOW_SAMPLES + DFT_ZERO_PAD) / 2 + 1; i++) { // only half because it should be circular symmetric (real input signal)
         float mag = std::abs(dftFrequencyBuffer[i]);
 
         if (mag > maxMagnitude) {
@@ -296,7 +302,7 @@ void Tuner::update() {
         }
     }
 
-    maxFrequency = maxIdx * SAMPLE_RATE / (float)DFT_WINDOW_SAMPLES;  // k * fs / N
+    maxFrequency = maxIdx * SAMPLE_RATE / (float)(DFT_WINDOW_SAMPLES + DFT_ZERO_PAD);  // k * fs / N
 
 }
 
@@ -304,13 +310,13 @@ void Tuner::update() {
 
 Reverb::Reverb(bool series) : Effect(false) { // maybe change apply so it copys input, otherise should be first in chain
     
-    combFilters[0] = CombFilter(0.1f, 0.742f);
-    combFilters[1] = CombFilter(0.1041f, 0.733f);
-    combFilters[2] = CombFilter(0.1125f, 0.715f);
-    combFilters[3] = CombFilter(0.1209f, 0.697f);
+    combFilters[0] = CombFilter(0.1f * 0.4f, 0.742f);
+    combFilters[1] = CombFilter(0.1041f * 0.4f, 0.733f);
+    combFilters[2] = CombFilter(0.1125f * 0.4f, 0.715f);
+    combFilters[3] = CombFilter(0.1209f * 0.4f, 0.697f);
 
-    allPassFilters[0] = AllPassFilter(0.0219f, 0.7f);
-    allPassFilters[1] = AllPassFilter(0.007021f, 0.7f);
+    allPassFilters[0] = AllPassFilter(0.0219f * 0.4f, 0.2f);
+    allPassFilters[1] = AllPassFilter(0.007021f * 0.6f, 0.2f);
 
     enabled = EffectParameter("> Reverb", false);
 
@@ -336,7 +342,7 @@ void Reverb::apply(const float* in, float* out, size_t samples) {
             // allPassFilters[i].apply(out, out, samples); // out -> out series application // IF THIS IS ADDING BACK TO OUTPUT THEN ITS NOT REALLY SERIES (See phaser)
         } 
 
-        out[j] += output; // maybe make just assignment
+        out[j] += output;
 
     }
 
@@ -345,7 +351,7 @@ void Reverb::apply(const float* in, float* out, size_t samples) {
 void Reverb::update() {
 
     for (int i = 0; i < REVERB_NUM_COMB_FILTERS; i++) {
-        combFilters[i].setParams(depth.value, mix.value);
+        combFilters[i].setParams(depth.value, mix.value * 0.4f);
     }
 
     for (int i = 0; i < REVERB_NUM_AP_FILTERS; i++) {
@@ -543,18 +549,34 @@ void Metronome::apply(const float* in, float* out, size_t samples) {
 
 }
 
+
 PitchShifter::PitchShifter(bool series) : Effect(series) {
 
-    windowInputSamples = CircularBuffer((float*)sdram_alloc(SHIFTER_WINDOW_SIZE * sizeof(float)), SHIFTER_WINDOW_SIZE, 0);
-    windowBuffer = (float*)sdram_alloc(SHIFTER_WINDOW_SIZE * sizeof(float));
-    windowOutputSamples = (float*)sdram_alloc(SHIFTER_WINDOW_SIZE * sizeof(float), true);
-    lastPhiA = (float*)sdram_alloc(SHIFTER_WINDOW_SIZE * sizeof(float), true);
-    lastPhiS = (float*)sdram_alloc(SHIFTER_WINDOW_SIZE * sizeof(float), true);
-    synthesisBuffer = (float*)sdram_alloc(SHIFTER_WINDOW_SIZE * sizeof(float), true);
-    resampleBuffer = (float*)sdram_alloc(SHIFTER_WINDOW_SIZE * sizeof(float), true);
+    enabled = EffectParameter<bool> ("> Pitch Shifter", false);
 
-    w = (float*)sdram_alloc(SHIFTER_WINDOW_SIZE * sizeof(float));
+    windowInputSamples = CircularBuffer((float*)sdram_alloc(SHIFTER_WINDOW_SIZE * sizeof(float)), SHIFTER_WINDOW_SIZE, 0);
+    // windowBuffer = (float*)sdram_alloc(SHIFTER_WINDOW_SIZE * sizeof(float));
+    // windowOutputSamples = (float*)sdram_alloc(SHIFTER_WINDOW_SIZE * sizeof(float), true);
+    // lastPhiA = (float*)sdram_alloc(SHIFTER_WINDOW_SIZE * sizeof(float), true);
+    // lastPhiS = (float*)sdram_alloc(SHIFTER_WINDOW_SIZE * sizeof(float), true);
+    // synthesisBuffer = (float*)sdram_alloc(SHIFTER_WINDOW_SIZE * sizeof(float), true);
+    // resampleBuffer = (float*)sdram_alloc(SHIFTER_WINDOW_SIZE * sizeof(float), true);
+    memset(resampleBuffer, 0, sizeof(float) * SHIFTER_WINDOW_SIZE);
+    memset(windowOutputSamples, 0, sizeof(float) * SHIFTER_WINDOW_SIZE);
+    memset(outputBuffer, 0, sizeof(float) * SHIFTER_WINDOW_SIZE);
+    memset(lastPhiA, 0, sizeof(float) * SHIFTER_WINDOW_SIZE);
+    memset(lastPhiS, 0, sizeof(float) * SHIFTER_WINDOW_SIZE);
+
+
+    // w = (float*)sdram_alloc(SHIFTER_WINDOW_SIZE * sizeof(float));
     hanningWindow(w, SHIFTER_WINDOW_SIZE);
+
+    fft_obj = FFT(SHIFTER_WINDOW_SIZE, 0, true, twiddles, invTwiddles);
+
+    daisyPitchShifter.Init(SAMPLE_RATE);
+    daisyPitchShifter.SetDelSize(2400);
+    daisyPitchShifter.SetFun(0);
+    daisyPitchShifter.SetTransposition(0);
 
 }
 
@@ -566,7 +588,7 @@ void PitchShifter::apply(const float* in, float* out, size_t samples) {
     if (daisyMode.value) {
         for (size_t i = 0; i < samples; i++) {
             float s = in[i];
-            out[i] = daisyPitchShifter.Process(s);
+            out[i] = daisyPitchShifter.Process(s) * 0.5f; // no worky
         }
 
         return;
@@ -576,7 +598,11 @@ void PitchShifter::apply(const float* in, float* out, size_t samples) {
         windowInputSamples.writeNext(in[i]);
     }
     
-    memcpy(out, windowOutputSamples, samples * sizeof(float));
+    int idx = windowCurrentSamples - (SHIFTER_WINDOW_SIZE - SHIFTER_NEW_SAMPLES);
+    if (idx >= 0)
+        memcpy(out, outputBuffer + idx, samples * sizeof(float));
+    else
+        memset(out, 0, samples * sizeof(float));
 
     windowCurrentSamples += samples;
     
@@ -584,57 +610,90 @@ void PitchShifter::apply(const float* in, float* out, size_t samples) {
     
     for (size_t i = 0; i < SHIFTER_WINDOW_SIZE; i++) { // align correctly and apply hanning window
         size_t inputIdx = i + windowStartIdx;
-        if (inputIdx > SHIFTER_WINDOW_SIZE)
+        if (inputIdx >= SHIFTER_WINDOW_SIZE)
             inputIdx -= SHIFTER_WINDOW_SIZE;
 
         windowBuffer[i] = windowInputSamples.buffer[inputIdx] * w[i];
     }
-    // if/when i separate, it should be separated at this point
-    // after this copy to window buffer, it will be fine to write to window input samples
 
-    // fourier analysis
-    fft(windowBuffer, SHIFTER_WINDOW_SIZE, frequencyBuffer, 0);
+    memcpy(outputBuffer, windowOutputSamples, sizeof(float) * SHIFTER_WINDOW_SIZE);
+    
+    windowCurrentSamples = SHIFTER_WINDOW_SIZE - SHIFTER_NEW_SAMPLES;
+    windowStartIdx = (windowStartIdx + SHIFTER_NEW_SAMPLES) % SHIFTER_WINDOW_SIZE;
+    readyToProcess = true;
 
-    for (size_t i = 0; i < SHIFTER_WINDOW_SIZE; i++) { // re-adjust phase & copy to output freq buffer
+}
 
-        const std::complex<float> s = frequencyBuffer[i];
-        const float phiA = std::arg(s);
+#define W_BIN_SCALE (2.0f * PI_F * SAMPLE_RATE / (float)SHIFTER_WINDOW_SIZE)
+#define DEL_W_SCALE (1.0f / (float)(SHIFTER_NEW_SAMPLES * INV_SAMPLE_RATE))
+#define INV_NEW_SAMPLES (1.0f / (float)SHIFTER_NEW_SAMPLES)
+#define INV_N (1.0f / (float)SHIFTER_WINDOW_SIZE)
+#define TWO_PI (2.0f * PI_F)
+#define INV_TWO_PI (1.0f / TWO_PI)
 
-        const float wBin = i * SAMPLE_RATE / (float)SHIFTER_WINDOW_SIZE;
-        const float delw = (phiA - lastPhiA[i]) / (SHIFTER_NEW_SAMPLES * INV_SAMPLE_RATE) - wBin;
+void PitchShifter::onTimer() { 
+
+    if (!readyToProcess) return;
+
+    readyToProcess = false;
+
+    uint32_t start = System::GetUs();
+
+    fft_obj.fft(windowBuffer, frequencyBuffer);
+
+    fft_time = System::GetUs() - start;
+    start = System::GetUs();
+
+    for (size_t i = 0; i < SHIFTER_WINDOW_SIZE; i++) {
+
+        // const std::complex<float> s = frequencyBuffer[i];
+        // const float phiA = std::arg(s);
+        const float re = frequencyBuffer[i].real();
+        const float im = frequencyBuffer[i].imag();
+
+        const float phiA = std::atan2(im, re);
+
+        const float wBin = i * W_BIN_SCALE;
+        const float delw = (phiA - lastPhiA[i]) * DEL_W_SCALE - wBin;
         const float wWrapped = std::fmod(delw + PI_F, 2 * PI_F) - PI_F;
-        
+        // const float wWrapped = delw - TWO_PI * std::round(delw * INV_TWO_PI);
+    
         const float wTrue = wBin + wWrapped;
-        const float phiS = lastPhiS[i] + hopS * INV_SAMPLE_RATE * wTrue; 
+        const float phiS = lastPhiS[i] + hopS * INV_SAMPLE_RATE * wTrue; // TODO: profile, both options seem to work
+        // const float phiS = std::remainder(lastPhiS[i] + hopS * INV_SAMPLE_RATE * wTrue, TWO_PI);
+
+        const float delPhi = phiS - phiA;
+
+        const float c = std::cos(delPhi);
+        const float sn = std::sin(delPhi);
+
+        frequencyBuffer[i] = { re * c - im * sn, re * sn + im * c };
         
-        frequencyOutputBuffer[i] = std::polar(std::abs(s), phiS);
+        // frequencyOutputBuffer[i] = std::polar(std::abs(s), phiS);
         lastPhiS[i] = phiS;
         lastPhiA[i] = phiA;
     }
 
-    ifft(frequencyOutputBuffer, SHIFT_BUFFER_SIZE, synthesisBuffer);
+    process_time = System::GetUs() - start;
+    start = System::GetUs();
 
-    // add back with overlap TOTODODO
-    // idk how this eqn really works but i think what i have to do is have 2 synth buffers and
-    // add from this one (scaled by 1/n * w[i]) to the last one but shifted (right) by hop_s - think they overlap by hop_s, that way there are the right number of samples???
-    // this step will have not 256 samples
+    fft_obj.ifft(synthesisBuffer, frequencyBuffer);
 
-    // output [ { hop_s, already read }, remaining ] -> [ remaining, { hop_s zeros } ] + [ { hop_s zeros }, resampled synthesis * w[i] / N ]
-    static const float invN = 1 / (float)SHIFT_BUFFER_SIZE; 
-    for (int i = 0; i < SHIFT_BUFFER_SIZE; i++) {
-        if (i < SHIFT_BUFFER_SIZE - (int)hopS)
+    ifft_time = System::GetUs() - start;
+    start = System::GetUs();
+
+    for (int i = 0; i < SHIFTER_WINDOW_SIZE; i++) {
+        if (i < SHIFTER_WINDOW_SIZE - (int)hopS)
             resampleBuffer[i] = resampleBuffer[i + (int)hopS];
-        resampleBuffer[i] += w[i] * invN * synthesisBuffer[i];
+        else
+            resampleBuffer[i] = 0;
+
+        resampleBuffer[i] += w[i] * INV_N * synthesisBuffer[i].real();
     }
 
-    // resample - resmapled synth should be size 1024 - hop_s
-    resample(resampleBuffer, windowOutputSamples, hopS / SHIFTER_NEW_SAMPLES, SHIFTER_WINDOW_SIZE - hopS);
+    resample(resampleBuffer, windowOutputSamples, hopS * INV_NEW_SAMPLES, SHIFTER_WINDOW_SIZE - hopS);
 
-    // aint no way this is done in less than 1 ms, maybe it can be done in 5 idk bro
-
-    currentBufferA = !currentBufferA;
-    windowCurrentSamples = SHIFTER_WINDOW_SIZE - SHIFTER_NEW_SAMPLES;
-    windowStartIdx = (windowStartIdx + SHIFTER_NEW_SAMPLES) % SHIFTER_WINDOW_SIZE;
+    resample_time = System::GetUs() - start;
 
 }
 
@@ -644,7 +703,7 @@ void PitchShifter::update() {
     float semitones = (amount.value - 0.5f) * (12 / 0.5f);
     if (quantized.value)
         semitones = roundf(semitones);
-    hopS = powf(2, semitones / 12) * SHIFTER_NEW_SAMPLES; 
+    hopS = roundf(powf(2, semitones / 12) * SHIFTER_NEW_SAMPLES); 
 
     if (daisyMode.value)
         daisyPitchShifter.SetTransposition(semitones);
